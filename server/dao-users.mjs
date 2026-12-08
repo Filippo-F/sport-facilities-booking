@@ -23,27 +23,35 @@ const getUserById = (id) => {
   });
 };
 
+// Salt used to hash the password also when the email does not exist (see getUser).
+const DUMMY_SALT = crypto.randomBytes(16).toString('hex');
+
 // Used at log-in time to verify username and password.
 const getUser = (email, password) => {
   return new Promise((resolve, reject) => {
     const sql = 'SELECT * FROM users WHERE email=?';
     db.get(sql, [email], (err, row) => {
-      if (err) {
-        reject(err);
-      } else if (row === undefined) {
-        resolve(false); // no user found with that email
-      }
-      else {
-        const user = { id: row.id, username: row.email, name: row.name, secret: row.secret, lastTotpStep: row.lastTotpStep, score: row.score };
+      if (err)
+        return reject(err);
 
+      // The password is hashed even when no user has that email: otherwise the answer for an unknown
+      // email would come back much faster, and the response time would reveal which emails are registered.
+      const salt = row ? row.salt : DUMMY_SALT;
+      // Errors thrown here (e.g. a password that is not a string) would not be caught by the Promise, because
+      // this code runs inside a callback: the try turns them into a rejection instead of crashing the server.
+      try {
         // Hash comparison is done asynchronously since this is CPU-intensive and we want to avoid blocking the server.
-        crypto.scrypt(password, row.salt, 32, function (err, hashedPassword) {   // hash the provided password with the stored salt and compare it to the stored hash
-          if (err) return reject(err);  // "return" so that the comparison below never runs on an undefined hash
-          if (!crypto.timingSafeEqual(Buffer.from(row.hash, 'hex'), hashedPassword))   // timingSafeEqual is used to prevent timing attacks. 
-            resolve(false);
-          else
-            resolve(user);
+        crypto.scrypt(password, salt, 32, function (err, hashedPassword) {   // hash the provided password with the stored salt and compare it to the stored hash
+          if (err)
+            return reject(err);  // "return" so that the comparison below never runs on an undefined hash
+          if (row === undefined)
+            return resolve(false);  // no user found with that email
+          if (!crypto.timingSafeEqual(Buffer.from(row.hash, 'hex'), hashedPassword))   // timingSafeEqual is used to prevent timing attacks.
+            return resolve(false);
+          resolve({ id: row.id, username: row.email, name: row.name, secret: row.secret, lastTotpStep: row.lastTotpStep, score: row.score });
         });
+      } catch (err) {
+        reject(err);
       }
     });
   });

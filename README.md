@@ -124,6 +124,12 @@ Example: `SESSION_SECRET="$(openssl rand -hex 32)" NODE_ENV=production node inde
 **Authentication and sessions**
 - Passwords are stored as scrypt hashes with a per-user salt and compared with `crypto.timingSafeEqual`.
 - Login errors are generic: they never reveal whether the username or the password was wrong.
+  The password is hashed even for unknown emails, so the response time does not reveal which emails exist
+  (tested: about 38 ms in both cases, while before an unknown email answered in about 2 ms instead of 32).
+- **Brute-force limit on the password:** at most 10 failed logins every 15 minutes per IP address
+  (express-rate-limit); successful logins are not counted. The limit is per IP and not per account, so
+  nobody can lock a real user out by failing on purpose.
+- **General rate limit:** every `/api` route accepts at most 300 requests every 15 minutes per IP address.
 - Server-side sessions (express-session + Passport). The session stores only the user id: everything
   else, including the TOTP secret, is reloaded from the database at each request and never sent to the client.
 - Session cookie: `HttpOnly`, `SameSite=Lax` (CSRF protection), `Secure` in production, 2-hour lifetime.
@@ -148,10 +154,17 @@ Example: `SESSION_SECRET="$(openssl rand -hex 32)" NODE_ENV=production node inde
 
 **Input and errors**
 - Every request is validated with express-validator (types, ranges, duplicates, TOTP code as exactly 6 digits);
-  all SQL queries are parameterized.
-- A final error handler turns malformed JSON into a 400 and any unexpected error into a generic 500, so
+  all SQL queries are parameterized. Username and password must be strings: a numeric password used to
+  crash the server with a single unauthenticated request (fixed and tested).
+- A final error handler turns malformed JSON into a 400, a body over 100 kB into a 413, and any unexpected error into a generic 500, so
   stack traces and file paths never reach the client. Database errors during login no longer crash the process.
 - CORS allows a single configured origin with credentials, never a wildcard.
+- The `X-Powered-By` header is disabled, so responses do not advertise the framework.
+- **CSRF:** every POST, PUT and DELETE must carry an `Origin` header equal to the client's origin
+  (`CORS_ORIGIN`), otherwise the server answers 403. Browsers set this header themselves and a web page
+  cannot change it, so requests started by another website are refused by the server. This adds to the
+  other layers: the cookie is `SameSite=Lax`, the API reads only JSON bodies, and CORS rejects other origins.
+  A token is not used: it would protect the same cases and, like this check, would not help against XSS.
 
 **Data consistency**
 - A `UNIQUE` constraint makes it impossible to book the same facility twice, and foreign keys are enforced.
@@ -167,6 +180,10 @@ Example: `SESSION_SECRET="$(openssl rand -hex 32)" NODE_ENV=production node inde
 - **TOTP lockout:** someone who knows a user's password can lock that user's TOTP step for 5 minutes. This is
   the accepted trade-off, since locking the password login instead would let anyone block any account; in
   this app the TOTP step can also be skipped.
+- **Rate limits are per IP and in memory:** devices behind the same public IP (for example a university or
+  office network, or all local tests from `localhost`) share the same counters, and restarting the server
+  resets them. Behind a reverse proxy, without `app.set('trust proxy', 1)` every client would appear with the
+  proxy's IP and share a single counter.
 - **No HTTPS in development:** in production the app is meant to sit behind a reverse proxy terminating TLS,
   which also needs `app.set('trust proxy', 1)` for the `Secure` cookie.
 - **No automated tests:** the behaviours above were verified manually with scripted requests.
@@ -182,16 +199,21 @@ Example: `SESSION_SECRET="$(openssl rand -hex 32)" NODE_ENV=production node inde
 
 ## API reference
 
+POST, PUT and DELETE calls must send the client's origin in the `Origin` header. The browser does it by
+itself; when calling the API with a tool such as curl, add `-H "Origin: http://localhost:5173"`.
+
 Error responses always have the shape `{ "error": "<message>" }`:
 
 | Status | Meaning |
 |---|---|
 | 400 | malformed JSON body |
 | 401 | missing or invalid authentication (generic message) |
+| 403 | POST, PUT or DELETE without the client's `Origin` header (CSRF protection) |
 | 404 | the resource does not exist **or belongs to another user** (the two cases are indistinguishable) |
 | 409 | business rule violation; the message explains it (not enough equipment, facility already booked, too early to book again) |
+| 413 | request body too large |
 | 422 | input validation error |
-| 429 | too many TOTP attempts |
+| 429 | too many requests: TOTP attempts, failed logins, or the general API limit |
 | 500 | internal error; details only in the server log, never in the response |
 
 ### Public
@@ -208,6 +230,7 @@ Error responses always have the shape `{ "error": "<message>" }`:
 
 - POST `/api/sessions`
   - Login with username and password. The generic 401 message does not reveal which of the two is wrong.
+  - 429 after 10 failed logins in 15 minutes from the same IP address.
   - Request: `{ "username": "u2@p.it", "password": "pwd" }`
   - Response: `{ "id": 2, "username": "u2@p.it", "name": "Alice", "score": -1, "canDoTotp": true, "isTotp": false }`
 

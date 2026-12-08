@@ -4,6 +4,7 @@ import express from 'express'; // express web framework
 import morgan from 'morgan';  // logging middleware
 import { check, param, validationResult } from 'express-validator'; // validation middleware
 import cors from 'cors';  // CORS middleware
+import { rateLimit } from 'express-rate-limit';  // limits the number of requests per client (brute-force protection on login)
 
 /** Authentication-related imports **/
 import passport from 'passport';            // authentication middleware
@@ -17,6 +18,7 @@ import reservationsDao from './dao-reservations.mjs'; // module for accessing re
 
 /*** init express and set-up the middlewares ***/
 const app = express();
+app.disable('x-powered-by');  // do not advertise the framework in every response header
 app.use(morgan('dev'));
 app.use(express.json());
 
@@ -26,6 +28,30 @@ const corsOptions = {
   credentials: true,
 };
 app.use(cors(corsOptions));   // enable CORS
+
+// CSRF protection checked by the server: a request that changes data (POST, PUT, DELETE) is accepted only
+// if its Origin header is the client's origin. Browsers add this header by themselves and a web page cannot
+// change it, so a request started by another website is refused here even if its cookie were sent.
+// Requests without Origin are refused too: the client runs on a different origin from the server, so every
+// request it makes carries the header (tools like curl must add it by hand).
+const SAFE_METHODS = ['GET', 'HEAD', 'OPTIONS'];
+app.use('/api', (req, res, next) => {
+  if (SAFE_METHODS.includes(req.method) || req.get('Origin') === corsOptions.origin)
+    return next();
+  return res.status(403).json({ error: 'Request origin not allowed' });
+});
+
+// General limit on every API route: at most 300 requests every 15 minutes per IP address.
+// It is far above what a person using the app can do, and stops a script from flooding the server
+// (every route reads the database). The login has a stricter limit of its own, defined further down.
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later' },
+});
+app.use('/api', apiLimiter);
 
 /*** Passport ***/
 
@@ -175,9 +201,11 @@ app.get('/api/reservations', isLoggedIn, (req, res) => {
 
 // Validation rules for the equipment list, used in both POST and PUT requests.
 const equipmentChecks = [
-  check('equipment').isArray(),   // the equipment field must be an array (e.g. [{id: 1, quantity: 2}, {id: 2, quantity: 1}])
-  check('equipment.*.id').isInt({ min: 1 }),   // "*" checks each element of the array, so each element must have an "id" field that is an integer >= 1
-  check('equipment.*.quantity').isInt({ min: 1 }),   // each element must have a "quantity" field that is an integer >= 1
+  check('equipment').isArray({ max: 20 }),   // the equipment field must be an array (e.g. [{id: 1, quantity: 2}, {id: 2, quantity: 1}]); "max" is a sanity limit, no facility type allows that many items
+  // "*" checks each element of the array, so each element must have an "id" field that is an integer >= 1.
+  // "toInt()" turns "1" into 1, so the strict comparisons with the DB ids (===) behave the same for numbers and numeric strings
+  check('equipment.*.id').isInt({ min: 1 }).toInt(),
+  check('equipment.*.quantity').isInt({ min: 1, max: 1000 }).toInt(),   // each element must have a "quantity" field that is an integer >= 1
   // the same equipment type cannot appear twice in the list
   check('equipment').custom(equipment => {   // "custom" allows us to define a custom validation function
     // if the number of unique ids is different from the number of elements, there are duplicates
@@ -195,7 +223,7 @@ const equipmentChecks = [
 app.post('/api/reservations', isLoggedIn,
   [
     check('facilityCode').isString().isLength({ min: 1, max: 10 }).optional(),  // "max: 10" for sanity checks to evitate absurdly long strings.
-    check('typeId').isInt({ min: 1 }).optional(),  // "optional()" because we can either provide facilityCode or typeId, but not both
+    check('typeId').isInt({ min: 1 }).toInt().optional(),  // "optional()" because we can either provide facilityCode or typeId, but not both
     ...equipmentChecks,    // spread operator includes all the above validation rules in the "equipmentChecks" array
   ],
   async (req, res) => {
@@ -279,24 +307,46 @@ function clientUserInfo(req) {
   return { id: user.id, username: user.username, name: user.name, score: user.score, canDoTotp: user.secret ? true : false, isTotp: req.session.method === 'totp' }; // "canDoTotp" is true if the user has a TOTP secret, "isTotp" is true if the user has completed the second authentication step with TOTP
 }
 
+// Brute-force limit on the password step: at most 10 attempts every 15 minutes per IP address.
+// The limit is per client and not per account, so an attacker cannot lock a real user out of their own account.
+// Successful logins are not counted.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts, please try again later' },
+});
+
 // POST /api/sessions
 // Login with username and password. THE ERROR MESSAGE IS GENERIC ON PURPOSE.
-app.post('/api/sessions', function (req, res, next) {
-  passport.authenticate('local', (err, user, info) => {   // "local" is the name of the strategy we defined above
-    if (err)
-      return next(err);  // "next(err)" will call the error-handling middleware, which will return a 500 error to the client.
-    if (!user) {
-      return res.status(401).json({ error: info });  
-    }
-    // success: establish the login session
-    req.login(user, (err) => {
+app.post('/api/sessions', loginLimiter,
+  // Both fields must be strings: a number or an object would reach crypto.scrypt, which accepts only
+  // strings and buffers. "max" values are sanity limits (an email is at most 254 characters).
+  [
+    check('username').isString().isLength({ min: 1, max: 254 }),
+    check('password').isString().isLength({ min: 1, max: 1024 }),
+  ],
+  function (req, res, next) {
+    const errors = validationResult(req);
+    if (!errors.isEmpty())
+      return res.status(401).json({ error: 'Incorrect username or password' });  // same answer as a wrong password
+    passport.authenticate('local', (err, user, info) => {   // "local" is the name of the strategy we defined above
       if (err)
-        return next(err);
+        return next(err);  // "next(err)" will call the error-handling middleware, which will return a 500 error to the client.
+      if (!user) {
+        return res.status(401).json({ error: info });
+      }
+      // success: establish the login session
+      req.login(user, (err) => {
+        if (err)
+          return next(err);
 
-      return res.json(clientUserInfo(req));   // return the user info to the client
-    });
-  })(req, res, next);
-});
+        return res.json(clientUserInfo(req));   // return the user info to the client
+      });
+    })(req, res, next);
+  });
 
 // POST /api/login-totp
 // Second authentication step: verifies the TOTP code. On success the session
@@ -368,6 +418,8 @@ app.delete('/api/sessions/current', (req, res) => {
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed')
     return res.status(400).json({ error: 'Malformed JSON body' });
+  if (err.type === 'entity.too.large')
+    return res.status(413).json({ error: 'Request body too large' });
   console.error(err);   // the details stay in the server log
   res.status(500).json({ error: 'Internal server error' });
 });
